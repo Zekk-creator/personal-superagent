@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS workout_draft_sets (
     grams INTEGER CHECK(grams >= 0),
     PRIMARY KEY (draft_id, position)
 );
+CREATE TABLE IF NOT EXISTS workout_draft_removed_rows (
+    draft_id INTEGER NOT NULL REFERENCES workout_drafts(id),
+    position INTEGER NOT NULL,
+    PRIMARY KEY (draft_id, position)
+);
 """
 
 

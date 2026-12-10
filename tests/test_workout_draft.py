@@ -97,6 +97,46 @@ class WorkoutDraftTest(unittest.TestCase):
         self.assertEqual(writes.count(True), 1)
         self.assertEqual(len(self.logged()), 5)
 
+    def test_add_remove_then_confirm_preserves_row_identity_and_source(self):
+        workout.record(self.store, "2026-12-08", "卧推", [8, 8, 7], 60)
+        self.cli("repeat", "卧推", "--date", self.day)
+        self.cli("remove-set", "1", "2", "--revision", "1")
+        self.cli("add-set", "1", "卧推", "--reps", "6", "--kg", "57.5", "--revision", "2")
+        self.cli("remove-set", "1", "4", "--revision", "3")
+        preview = self.cli("add-set", "1", "俯卧撑", "--reps", "10", "--revision", "4")
+        self.assertIn("5. 俯卧撑  自重 × 10", preview)
+        self.cli("edit", "1", "4", "--reps", "5", success=False)
+        self.cli("confirm", "1", "--revision", "4", success=False)
+        self.cli("confirm", "1", "--revision", "5")
+        self.cli("remove-set", "1", "3", "--revision", "5", success=False)
+        self.assertEqual(self.logged(), [("卧推", 8, 60000), ("卧推", 8, 60000), ("卧推", 7, 60000),
+                                         ("卧推", 8, 60000), ("卧推", 7, 60000), ("俯卧撑", 10, None)])
+
+    def test_empty_draft_can_be_refilled_without_reusing_deleted_number(self):
+        key = draft.create(self.store, "俯卧撑12")
+        draft.remove_set(self.store, key, 1, 1)
+        with self.assertRaisesRegex(ValueError, "没有训练组"):
+            draft.confirm(self.store, key, 2)
+        self.assertNotIn("确认入库：", draft.preview(self.store, key))
+        self.assertEqual(self.logged(), [])
+        draft.add_set(self.store, key, 2, "卧推", 5, 60)
+        self.assertIn("2. 卧推", draft.preview(self.store, key))
+        draft.confirm(self.store, key, 3)
+
+    def test_concurrent_add_at_one_revision_only_appends_once(self):
+        key = draft.create(self.store, "俯卧撑12")
+        def add_once(_):
+            try:
+                draft.add_set(self.store, key, 1, "俯卧撑", 10)
+                return True
+            except ValueError as exc:
+                self.assertIn("已更新", str(exc))
+                return False
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            self.assertEqual(list(pool.map(add_once, range(12))).count(True), 1)
+        draft.confirm(self.store, key, 2)
+        self.assertEqual(self.logged(), [("俯卧撑", 12, None), ("俯卧撑", 10, None)])
+
     def test_commit_failure_rolls_back_all_sets_and_allows_retry(self):
         key = draft.create(self.store, self.sample)
         with self.store.connection(write=True) as conn:

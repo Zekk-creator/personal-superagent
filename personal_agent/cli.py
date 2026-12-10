@@ -58,6 +58,16 @@ def parser():
     load = edit.add_mutually_exclusive_group()
     load.add_argument("--kg")
     load.add_argument("--bodyweight", action="store_true")
+    add = training.add_parser("add-set", help="append one set to a reviewed draft")
+    add.add_argument("id", type=int)
+    add.add_argument("exercise")
+    add.add_argument("--reps", type=int, required=True)
+    add.add_argument("--kg", help="kilograms; omit for bodyweight")
+    add.add_argument("--revision", type=int, required=True)
+    remove = training.add_parser("remove-set", help="remove one numbered set from a reviewed draft")
+    remove.add_argument("id", type=int)
+    remove.add_argument("position", type=int)
+    remove.add_argument("--revision", type=int, required=True)
     confirm = training.add_parser("confirm", help="log all sets from a reviewed draft once")
     confirm.add_argument("id", type=int)
     confirm.add_argument("--revision", type=int, required=True, help="version displayed in the preview")
@@ -130,6 +140,12 @@ def workout_command(store, args):
         print(workout_draft.preview(store, args.id))
     elif args.action == "edit":
         workout_draft.edit(store, args.id, args.position, reps=args.reps, kg=args.kg, bodyweight=args.bodyweight)
+        print(workout_draft.preview(store, args.id))
+    elif args.action == "add-set":
+        workout_draft.add_set(store, args.id, args.revision, args.exercise, args.reps, args.kg)
+        print(workout_draft.preview(store, args.id))
+    elif args.action == "remove-set":
+        workout_draft.remove_set(store, args.id, args.revision, args.position)
         print(workout_draft.preview(store, args.id))
     elif args.action == "confirm":
         added = workout_draft.confirm(store, args.id, args.revision)

@@ -164,7 +164,7 @@ def preview(store, draft):
     lines = [f"草稿 #{draft} · 第 {header['revision']} 版 · {state} · {header['day']}",
              f"来源：{header['source']}", f"{len({r['exercise'] for r in rows})} 个动作，共 {len(rows)} 组"]
     lines.extend(f"{r['position']}. {r['exercise']}  {workout.format_set(r)}" for r in rows)
-    if not header["confirmed"]:
+    if not header["confirmed"] and rows:
         command = ["personal-agent"]
         default_home = Path(os.environ.get("PERSONAL_AGENT_HOME", "~/.personal-agent")).expanduser().resolve()
         if store.path.parent.resolve() != default_home:
@@ -172,6 +172,44 @@ def preview(store, draft):
         command.extend(["workout", "confirm", str(draft), "--revision", str(header["revision"])])
         lines.append("确认入库：" + shlex.join(command))
     return "\n".join(lines)
+
+
+def check_version(header, revision):
+    if revision != header["revision"]:
+        raise ValueError(f"草稿已更新到第 {header['revision']} 版，请重新执行 workout preview {header['id']}。")
+
+
+def add_set(store, draft, revision, exercise, reps, kg=None):
+    exercise = workout.validate_sets(exercise, [reps])
+    grams = workout.weight_grams(kg)
+    with store.connection(write=True) as conn:
+        header = get_draft(conn, draft)
+        check_version(header, revision)
+        if header["confirmed"]:
+            raise ValueError("这份草稿已入库。")
+        # Keep existing line numbers stable, including when the last line was removed.
+        position = conn.execute(
+            """SELECT coalesce(max(position), 0)+1 FROM (
+                   SELECT max(position) AS position FROM workout_draft_sets WHERE draft_id=?
+                   UNION ALL SELECT max(position) FROM workout_draft_removed_rows WHERE draft_id=?
+               )""", (draft, draft),
+        ).fetchone()[0]
+        conn.execute("INSERT INTO workout_draft_sets(draft_id, position, exercise, reps, grams) VALUES (?, ?, ?, ?, ?)",
+                     (draft, position, exercise, reps, grams))
+        conn.execute("UPDATE workout_drafts SET revision=revision+1 WHERE id=?", (draft,))
+
+
+def remove_set(store, draft, revision, position):
+    with store.connection(write=True) as conn:
+        header = get_draft(conn, draft)
+        check_version(header, revision)
+        if header["confirmed"]:
+            raise ValueError("这份草稿已入库。")
+        deleted = conn.execute("DELETE FROM workout_draft_sets WHERE draft_id=? AND position=?", (draft, position))
+        if not deleted.rowcount:
+            raise ValueError(f"草稿 #{draft} 没有第 {position} 行。")
+        conn.execute("INSERT INTO workout_draft_removed_rows VALUES (?, ?)", (draft, position))
+        conn.execute("UPDATE workout_drafts SET revision=revision+1 WHERE id=?", (draft,))
 
 
 def edit(store, draft, position, *, reps=None, kg=None, bodyweight=False):
@@ -196,14 +234,15 @@ def edit(store, draft, position, *, reps=None, kg=None, bodyweight=False):
 def confirm(store, draft, revision):
     with store.connection(write=True) as conn:
         header = get_draft(conn, draft)
-        if revision != header["revision"]:
-            raise ValueError(f"草稿已更新到第 {header['revision']} 版，请重新执行 workout preview {draft}。")
+        check_version(header, revision)
         if header["confirmed"]:
             return False
-        conn.execute(
+        inserted = conn.execute(
             """INSERT INTO workout_sets(day, exercise, reps, grams)
                SELECT ?, exercise, reps, grams FROM workout_draft_sets WHERE draft_id=? ORDER BY position""",
             (header["day"], draft),
         )
+        if not inserted.rowcount:
+            raise ValueError("草稿没有训练组，请先添加一组再确认。")
         conn.execute("UPDATE workout_drafts SET confirmed=1 WHERE id=?", (draft,))
     return True
