@@ -6,12 +6,12 @@ import signal
 import sqlite3
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
 from .inbox import Inbox, read_text
-from .model import Ollama, run_job
+from .model import Ollama
+from .runtime import run_service
 from .store import Store
 from . import workout, workout_draft
 
@@ -101,30 +101,7 @@ def serve(store, args):
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
     print(f"Workers ready ({args.model}, concurrency {args.workers}).", flush=True)
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        active = set()
-        scan_error = None
-        while not stopped.is_set():
-            if inbox:
-                try:
-                    inbox.scan(store)
-                    scan_error = None
-                except OSError as exc:
-                    if str(exc) != scan_error:
-                        scan_error = str(exc)
-                        print(f"Inbox unavailable: {exc}", file=sys.stderr, flush=True)
-            for future in list(active):
-                if future.done():
-                    active.remove(future)
-                    future.result()
-            while len(active) < args.workers and not stopped.is_set():
-                job = store.claim()
-                if not job:
-                    break
-                active.add(pool.submit(run_job, store, job, model))
-            stopped.wait(0.5)
-        for future in active:
-            future.result()
+    run_service(store, model, args.workers, inbox, stopped)
 
 
 def workout_command(store, args):

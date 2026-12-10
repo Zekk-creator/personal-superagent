@@ -21,6 +21,7 @@ class Job:
 
 MAX_ATTEMPTS = 3
 LEASE_SECONDS = 150
+SCHEMA_VERSION = 1
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -34,6 +35,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     attempts INTEGER NOT NULL DEFAULT 0,
     error TEXT
 );
+CREATE INDEX IF NOT EXISTS queued_tasks ON tasks(updated, thread) WHERE state='queued';
+CREATE INDEX IF NOT EXISTS running_expiry ON tasks(expires) WHERE state='running';
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
     thread TEXT NOT NULL REFERENCES tasks(thread),
@@ -61,17 +64,55 @@ CREATE TABLE IF NOT EXISTS decisions (
 """
 
 
+def is_busy(exc):
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xff) in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED
+    return str(exc).lower() in {"database is locked", "database table is locked", "database schema is locked"}
+
+
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, lease_seconds=LEASE_SECONDS):
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = path
-        with self.connection() as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA + workout.SCHEMA)
+        self.lease_seconds = lease_seconds
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self._initialize()
+                break
+            except sqlite3.OperationalError as exc:
+                if not is_busy(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+    def _initialize(self):
+        with self.connection(timeout=0.25) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise ValueError(f"Database schema {version} requires a newer personal-agent")
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                conn.execute("PRAGMA journal_mode=WAL")
+            if version == SCHEMA_VERSION:
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise ValueError(f"Database schema {version} requires a newer personal-agent")
+            if version < SCHEMA_VERSION:
+                # executescript would implicitly commit before the migration.
+                statement = ""
+                for line in (SCHEMA + workout.SCHEMA).splitlines(keepends=True):
+                    statement += line
+                    if sqlite3.complete_statement(statement):
+                        conn.execute(statement)
+                        statement = ""
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            conn.commit()
 
     @contextmanager
-    def connection(self, *, write=False):
-        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+    def connection(self, *, write=False, timeout=10):
+        conn = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
@@ -144,8 +185,18 @@ class Store:
             self._add_input(conn, row["thread"], f"已确认：{row['question']}\n我的回答：{answer}")
             return row["thread"]
 
-    def claim(self):
-        with self.connection(write=True) as conn:
+    def claim(self, *, timeout=10):
+        now = time.time()
+        with self.connection(timeout=timeout) as conn:
+            ready = conn.execute(
+                """SELECT 1 FROM tasks WHERE state='queued' AND ready<=?
+                   UNION ALL SELECT 1 FROM tasks WHERE state='running' AND expires<=? LIMIT 1""",
+                (now, now),
+            ).fetchone()
+        if ready is None:
+            return None
+        # A competing service may have claimed the candidate since the read.
+        with self.connection(write=True, timeout=timeout) as conn:
             now = time.time()
             conn.execute(
                 """UPDATE tasks SET state=CASE WHEN attempts>=? THEN 'failed' ELSE 'queued' END,
@@ -164,7 +215,7 @@ class Store:
             conn.execute(
                 """UPDATE tasks SET state='running', attempts=attempts+1, token=?, expires=?
                    WHERE thread=?""",
-                (job.token, now + LEASE_SECONDS, job.thread),
+                (job.token, now + self.lease_seconds, job.thread),
             )
             return job
 
@@ -175,11 +226,32 @@ class Store:
             return bool(conn.execute(
                 """UPDATE tasks SET expires=? WHERE thread=? AND token=?
                    AND revision=? AND expires>?""",
-                (now + LEASE_SECONDS, job.thread, job.token, job.revision, now),
+                (now + self.lease_seconds, job.thread, job.token, job.revision, now),
             ).rowcount)
 
-    def finish(self, job, *, reply=None, error=None, questions=()):
-        with self.connection(write=True) as conn:
+    def live_tokens(self, jobs):
+        if not jobs:
+            return {}
+        tokens = tuple(job.token for job in jobs)
+        marks = ",".join("?" for _ in tokens)
+        with self.connection(timeout=0.25) as conn:
+            rows = conn.execute(
+                f"SELECT token, revision, expires FROM tasks WHERE state='running' AND token IN ({marks})", tokens,
+            )
+            return {r["token"]: r for r in rows}
+
+    def release(self, job, *, timeout=10):
+        """Return interrupted work to the queue without spending a model retry."""
+        with self.connection(write=True, timeout=timeout) as conn:
+            conn.execute(
+                """UPDATE tasks SET state='queued', token=NULL, expires=NULL, ready=0,
+                   attempts=CASE WHEN revision=? THEN max(attempts-1, 0) ELSE attempts END
+                   WHERE thread=? AND state='running' AND token=?""",
+                (job.revision, job.thread, job.token),
+            )
+
+    def finish(self, job, *, reply=None, error=None, questions=(), timeout=10):
+        with self.connection(write=True, timeout=timeout) as conn:
             now = time.time()
             row = conn.execute(
                 "SELECT * FROM tasks WHERE thread=? AND token=? AND expires>?",

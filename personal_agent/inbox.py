@@ -34,9 +34,11 @@ class Inbox:
         # The same filename in two inboxes must not share a task's context.
         self.namespace = hashlib.sha256(os.fsencode(self.directory)).hexdigest()[:10]
         self.stamps = {}
+        self.read_errors = {}
 
     def scan(self, store):
         seen = {}
+        read_errors = {}
         for path in sorted(self.directory.iterdir()):
             if path.name.startswith(".") or path.suffix.lower() not in (".txt", ".md"):
                 continue
@@ -45,16 +47,23 @@ class Inbox:
                 if not stat.S_ISREG(info.st_mode):
                     continue
                 stamp = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                seen[path] = stamp
                 if self.stamps.get(path) == stamp:
+                    seen[path] = stamp
                     continue
                 body = read_text(path)
                 digest = hashlib.sha256(body.encode()).hexdigest()
                 thread = f"inbox/{self.namespace}/{path.name}"
                 if store.submit(thread, INBOX_BRIEF, (path.name, body), source=(str(path), digest)):
                     print(f"queued  {thread}", flush=True)
+                seen[path] = stamp
             except FileNotFoundError:
                 continue
-            except (OSError, ValueError) as exc:
+            except ValueError as exc:
+                seen[path] = stamp  # invalid content; try again when the file changes
                 print(f"Skipped {path.name}: {exc}", file=sys.stderr)
+            except OSError as exc:
+                read_errors[path] = str(exc)
+                if self.read_errors.get(path) != str(exc):
+                    print(f"Will retry {path.name}: {exc}", file=sys.stderr)
         self.stamps = seen
+        self.read_errors = read_errors
