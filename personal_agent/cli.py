@@ -13,7 +13,7 @@ from pathlib import Path
 from .inbox import Inbox, read_text
 from .model import Ollama, run_job
 from .store import Store
-from . import workout
+from . import workout, workout_draft
 
 
 def parser():
@@ -40,6 +40,21 @@ def parser():
     review = training.add_parser("review", help="start or continue a seven-day training review")
     review.add_argument("message", nargs="?", default="请复盘最近七天已记录的训练，概括训练天数、动作和组数。")
     review.add_argument("--end", default=date.today().isoformat())
+    draft = training.add_parser("draft", help="preview a Chinese training entry, without logging its sets")
+    draft.add_argument("text")
+    draft.add_argument("--date", help="training date YYYY-MM-DD (defaults to the date in the entry or today)")
+    preview = training.add_parser("preview", help="reopen a saved workout draft")
+    preview.add_argument("id", type=int)
+    edit = training.add_parser("edit", help="correct one numbered set in an open draft")
+    edit.add_argument("id", type=int)
+    edit.add_argument("position", type=int)
+    edit.add_argument("--reps", type=int)
+    load = edit.add_mutually_exclusive_group()
+    load.add_argument("--kg")
+    load.add_argument("--bodyweight", action="store_true")
+    confirm = training.add_parser("confirm", help="log all sets from a reviewed draft once")
+    confirm.add_argument("id", type=int)
+    confirm.add_argument("--revision", type=int, required=True, help="version displayed in the preview")
     decisions = commands.add_parser("decisions", help="list or answer open decisions from your tasks")
     choices = decisions.add_subparsers(dest="action", required=True)
     choices.add_parser("list")
@@ -97,7 +112,18 @@ def serve(store, args):
 
 
 def workout_command(store, args):
-    if args.action == "log":
+    if args.action == "draft":
+        draft = workout_draft.create(store, args.text, args.date)
+        print(workout_draft.preview(store, draft))
+    elif args.action == "preview":
+        print(workout_draft.preview(store, args.id))
+    elif args.action == "edit":
+        workout_draft.edit(store, args.id, args.position, reps=args.reps, kg=args.kg, bodyweight=args.bodyweight)
+        print(workout_draft.preview(store, args.id))
+    elif args.action == "confirm":
+        added = workout_draft.confirm(store, args.id, args.revision)
+        print(f"草稿 #{args.id} 已入库。" if added else f"草稿 #{args.id} 已经入库，本次新增 0 组。")
+    elif args.action == "log":
         workout.record(store, args.date, args.exercise, args.reps, args.kg)
         print(f"{args.date}  {args.exercise}  {len(args.reps)} sets recorded")
     elif args.action == "history":

@@ -17,6 +17,21 @@ CREATE TABLE IF NOT EXISTS workout_sets (
 );
 CREATE INDEX IF NOT EXISTS workout_exercise_day ON workout_sets(exercise, day, id);
 CREATE INDEX IF NOT EXISTS workout_day ON workout_sets(day);
+CREATE TABLE IF NOT EXISTS workout_drafts (
+    id INTEGER PRIMARY KEY,
+    day TEXT NOT NULL,
+    source TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    confirmed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS workout_draft_sets (
+    draft_id INTEGER NOT NULL REFERENCES workout_drafts(id),
+    position INTEGER NOT NULL,
+    exercise TEXT NOT NULL,
+    reps INTEGER NOT NULL CHECK(reps > 0),
+    grams INTEGER CHECK(grams >= 0),
+    PRIMARY KEY (draft_id, position)
+);
 """
 
 
@@ -47,25 +62,34 @@ def dates_in_request(text, end):
     return found
 
 
-def record(store, day, exercise, reps, kg=None):
-    day = iso_day(day)
+def validate_sets(exercise, reps):
     exercise = exercise.strip()
     if not exercise or len(exercise) > 100:
         raise ValueError("Use an exercise name of 1–100 characters")
     if not 1 <= len(reps) <= 100 or any(type(n) is not int or not 1 <= n <= 10000 for n in reps):
         raise ValueError("Enter 1–100 sets, each with 1–10000 reps")
-    grams = None
-    if kg is not None:
-        try:
-            weight = Decimal(str(kg))
-        except InvalidOperation as exc:
-            raise ValueError("Enter a weight in kilograms") from exc
-        if not weight.is_finite() or not 0 <= weight <= 10000:
-            raise ValueError("Enter a finite weight between 0 and 10000 kg")
-        scaled = weight * 1000
-        if scaled != scaled.to_integral_value():
-            raise ValueError("Weight supports up to three decimal places in kg")
-        grams = int(scaled)
+    return exercise
+
+
+def weight_grams(kg):
+    if kg is None:
+        return None
+    try:
+        weight = Decimal(str(kg))
+    except InvalidOperation as exc:
+        raise ValueError("Enter a weight in kilograms") from exc
+    if not weight.is_finite() or not 0 <= weight <= 10000:
+        raise ValueError("Enter a finite weight between 0 and 10000 kg")
+    scaled = weight * 1000
+    if scaled != scaled.to_integral_value():
+        raise ValueError("Weight supports up to three decimal places in kg")
+    return int(scaled)
+
+
+def record(store, day, exercise, reps, kg=None):
+    day = iso_day(day)
+    exercise = validate_sets(exercise, reps)
+    grams = weight_grams(kg)
     with store.connection(write=True) as conn:
         conn.executemany(
             "INSERT INTO workout_sets(day, exercise, reps, grams) VALUES (?, ?, ?, ?)",
