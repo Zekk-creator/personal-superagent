@@ -1,6 +1,6 @@
 # Personal Superagent
 
-一个本地运行的个人 Agent。把会议记录放进收件箱，它会整理决定、待办和悬而未决的问题。你可以同时让它处理另一件事，稍后回到原任务追加要求。任务和回复保存在 SQLite，模型由 Ollama 提供。
+一个本地运行的个人 Agent。你可以记录每组力量训练、查看上一次卧推的重量、复盘一周的训练，也可以把会议笔记交给收件箱。不同任务独立推进，需要你拍板的问题集中在一张清单里。任务和训练日志保存在 SQLite，模型由 Ollama 提供。
 
 首版实现受 DeepSeek Harness 团队的 [Super-agent 设计探索](https://mp.weixin.qq.com/s/zoS7GlReWPhfCjENGxXCdg) 启发，是独立的开源实现。
 
@@ -45,6 +45,41 @@ personal-agent send "读书会" "提取已确认的安排和仍需决定的事�
 personal-agent send "读书会" "根据刚才的记录，起草一段群通知。"
 personal-agent show "读书会"
 ```
+
+## 健身复盘
+
+训练日志按日期、动作、外部负重（kg）和每组次数保存。在同一重量下做了三组，就在一条命令里写三个次数。换重量时再记一条，自重动作省略 `--kg`。省略日期会使用运行设备的本地日期。记录和查看历史都可以离线使用。
+
+以下是虚构的读数。要隔离演示数据，可在第一个终端执行 `export PERSONAL_AGENT_HOME="$(mktemp -d)"`，用 `echo "$PERSONAL_AGENT_HOME"` 查看目录，再在另一个终端将同名变量设为该目录。
+
+```bash
+personal-agent workout log 卧推 --date 2026-12-04 --kg 55 --reps 8 8
+personal-agent workout log 卧推 --date 2026-12-08 --kg 60 --reps 8 8 6
+personal-agent workout log 俯卧撑 --date 2026-12-08 --reps 12 10
+personal-agent workout history 卧推 --end 2026-12-10
+```
+
+启动 Worker 后，提交复盘请求。`--end` 是七日窗口的最后一天。相同结束日期的追问会回到同一个任务。
+
+```bash
+personal-agent workout review --end 2026-12-10 '这七天记录了几天和几组？最近一次卧推每组做了几次？周末训练选周六还是周日，请加入待我决定。'
+personal-agent show fitness/2026-12-10
+personal-agent decisions list
+# 使用 list 输出的实际编号
+personal-agent decisions answer 1 '选周日'
+personal-agent show fitness/2026-12-10
+```
+
+这个例子有记录的训练日为 2 天，共 7 组。最近一个卧推训练日是 12 月 8 日，重量为 60 kg，次数依次为 8、8、6。同一天做两次训练时，当前版本将它们归入同一训练日。待决定清单也支持普通任务，例如 `personal-agent send 读书会 --decisions '帮我整理安排，把需要确定的平台列入待决定。' --file examples/inbox/周会.md`。回答后，该问题从待处理列表移除，原任务进入队列。
+
+### 模型实际看到的上下文
+
+- **七日摘要**。SQLite 计算有记录的日期数、总组数、总次数和动作数，列出组数最多的 8 个动作。完整计数覆盖全部动作。记录为空的日子只能解释为缺少日志。
+- **最近训练日**。请求点名一个动作时，程序查找截至复盘日期最近一个有记录的训练日，按录入顺序附上组数、重量和次数。每次最多匹配 3 个动作，每个动作内联前 12 组，同时给出该日实际总组数。
+- **历史召回**。`get_exercise_history(exercise, offset, day)` 是健身任务的只读模型工具，按动作名读取截至复盘日期的历次记录，也可用可选的 `day` 精确查询指定日期，每页 20 组，由新到旧，使用 `next_offset` 翻页。每轮 Worker 启动时锁定可读记录的最大 ID，使摘要和工具查询使用同一批数据。普通任务没有训练日志工具。任务附件仍由 `read_note` 分段读取。
+- **复盘展示**。Worker 选取需要查的训练记录、提取待确认事项。程序从 SQLite 的计数和原始组记录直接排出复盘正文，保留重量、次数和录入顺序。当前的健身复盘提供记录和决策清单。
+- **决策交付**。健身任务和启用 `--decisions` 的任务会交付 `reply` 和 `pending_decisions` 两个字段。模型返回普通文字或不符合结构要求时，再通过 Ollama 的 JSON Schema 格式完成交付。只有版本仍然有效的回复才会与问题一起写入数据库。用户的答案和原任务的重新排队在同一笔事务中完成。
+- **已有数据**。v0.2 在原数据库上增加训练、任务配置和决策表；从源码升级后重新运行 `python -m pip install .`，再重启 Worker。当前 CLI 支持力量和自重动作的按组记录。
 
 ## 一条消息如何变成结果
 

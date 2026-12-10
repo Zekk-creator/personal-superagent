@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import workout
+
 
 @dataclass(frozen=True)
 class Job:
@@ -45,6 +47,17 @@ CREATE TABLE IF NOT EXISTS inbox_files (
     path TEXT PRIMARY KEY,
     digest TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_options (
+    thread TEXT PRIMARY KEY REFERENCES tasks(thread),
+    review_end TEXT
+);
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY,
+    thread TEXT NOT NULL REFERENCES tasks(thread),
+    question TEXT NOT NULL,
+    answer TEXT,
+    UNIQUE(thread, question)
+);
 """
 
 
@@ -54,7 +67,7 @@ class Store:
         self.path = path
         with self.connection() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
+            conn.executescript(SCHEMA + workout.SCHEMA)
 
     @contextmanager
     def connection(self, *, write=False):
@@ -70,7 +83,7 @@ class Store:
         finally:
             conn.close()
 
-    def submit(self, thread, message, attachment=None, *, source=None):
+    def submit(self, thread, message, attachment=None, *, source=None, decisions=False, review_end=None):
         """Source is an optional (absolute inbox path, content digest) pair."""
         with self.connection(write=True) as conn:
             if source:
@@ -79,20 +92,57 @@ class Store:
                 if row and row["digest"] == digest:
                     return False
                 conn.execute("INSERT OR REPLACE INTO inbox_files VALUES (?, ?)", source)
-            now = time.time()
-            conn.execute(
-                """INSERT INTO tasks(thread, state, revision, updated) VALUES (?, 'queued', 1, ?)
-                   ON CONFLICT(thread) DO UPDATE SET
-                   state=CASE WHEN state='running' THEN 'running' ELSE 'queued' END,
-                   revision=revision+1, updated=excluded.updated, ready=0, attempts=0, error=NULL""",
-                (thread, now),
-            )
-            name, body = attachment or (None, None)
-            conn.execute(
-                "INSERT INTO events(thread, role, text, name, body) VALUES (?, 'user', ?, ?, ?)",
-                (thread, message, name, body),
-            )
+            self._add_input(conn, thread, message, attachment)
+            if decisions or review_end:
+                conn.execute(
+                    """INSERT INTO task_options(thread, review_end) VALUES (?, ?)
+                       ON CONFLICT(thread) DO UPDATE SET review_end=coalesce(excluded.review_end, review_end)""",
+                    (thread, review_end),
+                )
         return True
+
+    @staticmethod
+    def _add_input(conn, thread, message, attachment=None):
+        now = time.time()
+        conn.execute(
+            """INSERT INTO tasks(thread, state, revision, updated) VALUES (?, 'queued', 1, ?)
+               ON CONFLICT(thread) DO UPDATE SET
+               state=CASE WHEN state='running' THEN 'running' ELSE 'queued' END,
+               revision=revision+1, updated=excluded.updated, ready=0, attempts=0, error=NULL""",
+            (thread, now),
+        )
+        name, body = attachment or (None, None)
+        conn.execute(
+            "INSERT INTO events(thread, role, text, name, body) VALUES (?, 'user', ?, ?, ?)",
+            (thread, message, name, body),
+        )
+
+    def options(self, thread):
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM task_options WHERE thread=?", (thread,)).fetchone()
+
+    def decisions(self, thread=None):
+        with self.connection() as conn:
+            if thread is None:
+                return conn.execute("SELECT * FROM decisions WHERE answer IS NULL ORDER BY id").fetchall()
+            return conn.execute(
+                """SELECT * FROM decisions WHERE thread=?
+                   ORDER BY (answer IS NULL) DESC, id DESC LIMIT 12""", (thread,),
+            ).fetchall()
+
+    def answer_decision(self, decision_id, answer):
+        answer = answer.strip()
+        if not answer:
+            raise ValueError("Provide an answer")
+        with self.connection(write=True) as conn:
+            row = conn.execute(
+                "SELECT thread, question FROM decisions WHERE id=? AND answer IS NULL", (decision_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Unknown or already answered decision")
+            conn.execute("UPDATE decisions SET answer=? WHERE id=?", (answer, decision_id))
+            self._add_input(conn, row["thread"], f"已确认：{row['question']}\n我的回答：{answer}")
+            return row["thread"]
 
     def claim(self):
         with self.connection(write=True) as conn:
@@ -128,7 +178,7 @@ class Store:
                 (now + LEASE_SECONDS, job.thread, job.token, job.revision, now),
             ).rowcount)
 
-    def finish(self, job, *, reply=None, error=None):
+    def finish(self, job, *, reply=None, error=None, questions=()):
         with self.connection(write=True) as conn:
             now = time.time()
             row = conn.execute(
@@ -147,6 +197,11 @@ class Store:
                 conn.execute(
                     "INSERT INTO events(thread, role, text) VALUES (?, 'assistant', ?)",
                     (job.thread, reply),
+                )
+                conn.executemany(
+                    """INSERT INTO decisions(thread, question) VALUES (?, ?)
+                       ON CONFLICT(thread, question) DO NOTHING""",
+                    [(job.thread, question) for question in questions],
                 )
                 state = "done"
             else:

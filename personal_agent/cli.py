@@ -7,11 +7,13 @@ import sqlite3
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 
 from .inbox import Inbox, read_text
 from .model import Ollama, run_job
 from .store import Store
+from . import workout
 
 
 def parser():
@@ -23,6 +25,27 @@ def parser():
     send.add_argument("thread")
     send.add_argument("message")
     send.add_argument("--file", type=Path, help="attach a UTF-8 note (up to 64 KiB)")
+    send.add_argument("--decisions", action="store_true", help="enable the decision list for this task")
+    train = commands.add_parser("workout", help="log strength training and review a week")
+    training = train.add_subparsers(dest="action", required=True)
+    log = training.add_parser("log", help="record the reps of each set at one load")
+    log.add_argument("exercise")
+    log.add_argument("--reps", type=int, nargs="+", required=True)
+    log.add_argument("--kg", help="external weight in kilograms; omit for bodyweight")
+    log.add_argument("--date", default=date.today().isoformat())
+    history = training.add_parser("history", help="show recorded sets, newest first")
+    history.add_argument("exercise")
+    history.add_argument("--end", default=date.today().isoformat())
+    history.add_argument("--offset", type=int, default=0)
+    review = training.add_parser("review", help="start or continue a seven-day training review")
+    review.add_argument("message", nargs="?", default="请复盘最近七天已记录的训练，概括训练天数、动作和组数。")
+    review.add_argument("--end", default=date.today().isoformat())
+    decisions = commands.add_parser("decisions", help="list or answer open decisions from your tasks")
+    choices = decisions.add_subparsers(dest="action", required=True)
+    choices.add_parser("list")
+    answer = choices.add_parser("answer")
+    answer.add_argument("id", type=int)
+    answer.add_argument("answer")
     commands.add_parser("list", help="list tasks and their states")
     show = commands.add_parser("show", help="view a task and its replies")
     show.add_argument("thread")
@@ -73,6 +96,29 @@ def serve(store, args):
             future.result()
 
 
+def workout_command(store, args):
+    if args.action == "log":
+        workout.record(store, args.date, args.exercise, args.reps, args.kg)
+        print(f"{args.date}  {args.exercise}  {len(args.reps)} sets recorded")
+    elif args.action == "history":
+        end = workout.iso_day(args.end)
+        page = workout.history(store, args.exercise, end, None, args.offset)
+        if not page["sets_newest_first"]:
+            print("No recorded sets on this page.")
+        for row in page["sets_newest_first"]:
+            load = "bodyweight" if row["kg"] is None else f"{row['kg']:g} kg"
+            print(f"{row['day']}  {args.exercise}  {load} × {row['reps']}")
+        if page["next_offset"] is not None:
+            print(f"Next page: --offset {page['next_offset']}")
+    else:
+        end = workout.iso_day(args.end)
+        if not args.message.strip():
+            raise ValueError("Provide a review request")
+        thread = f"fitness/{end}"
+        store.submit(thread, args.message, review_end=end)
+        print(f"queued  {thread}")
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
@@ -86,8 +132,20 @@ def main(argv=None):
             if not args.message.strip():
                 raise ValueError("Provide a message")
             attachment = (args.file.name, read_text(args.file)) if args.file else None
-            store.submit(thread, args.message, attachment)
+            store.submit(thread, args.message, attachment, decisions=args.decisions)
             print(f"queued  {thread}")
+        elif args.command == "workout":
+            workout_command(store, args)
+        elif args.command == "decisions":
+            if args.action == "answer":
+                thread = store.answer_decision(args.id, args.answer)
+                print(f"queued  {thread}")
+            else:
+                rows = store.decisions()
+                for row in rows:
+                    print(f"#{row['id']}  {row['thread']}  {row['question']}")
+                if not rows:
+                    print("No pending decisions.")
         elif args.command == "list":
             for row in store.tasks():
                 print(f"{row['state']:8}  {row['thread']}")
