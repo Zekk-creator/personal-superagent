@@ -68,9 +68,14 @@ def parse_delivery(text):
     reply, questions = data.get("reply"), data.get("pending_decisions")
     if not isinstance(reply, str) or not reply.strip() or not isinstance(questions, list):
         raise ValueError("Missing reply or decision list")
-    if any(not isinstance(q, str) or not 0 < len(q.strip()) <= 500 for q in questions):
-        raise ValueError("Invalid decision in structured reply")
-    return reply.strip(), [q.strip() for q in questions]
+    clean = []
+    for item in questions:
+        question = item.get("question") if isinstance(item, dict) else item
+        if not isinstance(question, str) or len(question.strip()) > 500:
+            raise ValueError("Invalid decision in structured reply")
+        if question.strip() and question.strip() not in clean:
+            clean.append(question.strip())
+    return reply.strip(), clean
 
 
 class Ollama:
@@ -154,6 +159,10 @@ class TaskContext:
             self.latest = workout.mentioned_sessions(store, request, self.end, self.snapshot)
             if self.latest:
                 self.add_data("Latest recorded day per named exercise (individual sets)", self.latest)
+            for day in workout.dates_in_request(request, self.end):
+                for session in self.latest:
+                    page = self.invoke("get_exercise_history", {"exercise": session["exercise"], "day": day})
+                    self.add_data("History explicitly referenced in request", page)
         notes = [dict(row) for row in store.documents(thread)]
         if notes:
             self.add_data("Attached note snapshots (sizes in characters)", notes)

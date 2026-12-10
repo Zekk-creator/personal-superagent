@@ -74,6 +74,16 @@ class WorkoutTest(unittest.TestCase):
         empty = workout.history(self.store, "无记录", week["end"], snapshot)
         self.assertEqual(empty["sets_newest_first"], [])
 
+    def test_explicit_dated_request_recalls_correct_record_before_model_runs(self):
+        workout.record(self.store, "2026-12-04", "卧推", [8], 55)
+        workout.record(self.store, "2026-12-08", "卧推", [6], 60)
+        context = self.review("12月4日卧推多少？也查一下 2025-12-04。")
+        self.assertEqual([page["day_filter"] for page in context.pages], ["2026-12-04", "2025-12-04"])
+        self.assertEqual(context.pages[0]["sets_newest_first"][0]["kg"], 55)
+        self.assertFalse(context.pages[1]["sets_newest_first"])
+        self.assertEqual(parse_delivery('{"reply":"确认","pending_decisions":["",{"question":"周末哪天？"}]}'),
+                         ("确认", ["周末哪天？"]))
+
     def test_validation_leaves_no_partial_sets(self):
         for day, reps, kg in [
             ("2026-02-30", [8], 60), ("2026-12-08", [8, 0], 60),

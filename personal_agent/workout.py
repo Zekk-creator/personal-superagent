@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal, InvalidOperation
+import re
 
 
 SCHEMA = """
@@ -27,6 +28,23 @@ def iso_day(value):
     if value != parsed.isoformat():
         raise ValueError("Use a date in YYYY-MM-DD format")
     return value
+
+
+def dates_in_request(text, end):
+    """Resolve explicit ISO or Chinese calendar dates against the review year."""
+    pattern = r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)|(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]"
+    found = []
+    for match in re.finditer(pattern, text):
+        year, month, day = match.groups()[:3] if match[1] else match.groups()[3:]
+        try:
+            value = date(int(year or end[:4]), int(month), int(day)).isoformat()
+        except ValueError:
+            continue
+        if value not in found:
+            found.append(value)
+        if len(found) == 2:
+            break
+    return found
 
 
 def record(store, day, exercise, reps, kg=None):
