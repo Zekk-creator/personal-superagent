@@ -112,12 +112,37 @@ def parse(text, explicit_day=None, *, today=None):
 def create(store, text, day=None):
     day, rows = parse(text, day)
     with store.connection(write=True) as conn:
-        draft = conn.execute("INSERT INTO workout_drafts(day, source) VALUES (?, ?)", (day, text)).lastrowid
-        conn.executemany(
-            "INSERT INTO workout_draft_sets(draft_id, position, exercise, reps, grams) VALUES (?, ?, ?, ?, ?)",
-            [(draft, i, *row) for i, row in enumerate(rows, 1)],
-        )
+        return _insert_draft(conn, day, text, rows)
+
+
+def _insert_draft(conn, day, source, rows):
+    draft = conn.execute("INSERT INTO workout_drafts(day, source) VALUES (?, ?)", (day, source)).lastrowid
+    conn.executemany(
+        "INSERT INTO workout_draft_sets(draft_id, position, exercise, reps, grams) VALUES (?, ?, ?, ?, ?)",
+        ((draft, i, *row) for i, row in enumerate(rows, 1)),
+    )
     return draft
+
+
+def repeat(store, exercise, day, source_day=None):
+    day = workout.iso_day(day)
+    exercise = exercise.strip()
+    if not exercise:
+        raise ValueError("请提供要复用的动作名。")
+    if source_day is not None and workout.iso_day(source_day) > day:
+        raise ValueError("来源日期晚于本次训练日期。")
+    with store.connection(write=True) as conn:
+        if source_day is None:
+            source_day = conn.execute(
+                "SELECT max(day) FROM workout_sets WHERE exercise=? AND day<?", (exercise, day),
+            ).fetchone()[0]
+            if source_day is None:
+                raise ValueError(f"{day} 之前没有「{exercise}」的已入库记录。")
+        sets = workout.day_sets(conn, source_day, exercise)
+        if not sets:
+            raise ValueError(f"{source_day} 没有「{exercise}」的已入库记录。")
+        source = f"复用 {source_day} 的「{exercise}」训练记录"
+        return _insert_draft(conn, day, source, ((s["exercise"], s["reps"], s["grams"]) for s in sets))
 
 
 def get_draft(conn, draft):
@@ -137,7 +162,7 @@ def preview(store, draft):
         ).fetchall()
     state = "已入库" if header["confirmed"] else "待确认"
     lines = [f"草稿 #{draft} · 第 {header['revision']} 版 · {state} · {header['day']}",
-             f"原文：{header['source']}", f"{len({r['exercise'] for r in rows})} 个动作，共 {len(rows)} 组"]
+             f"来源：{header['source']}", f"{len({r['exercise'] for r in rows})} 个动作，共 {len(rows)} 组"]
     lines.extend(f"{r['position']}. {r['exercise']}  {workout.format_set(r)}" for r in rows)
     if not header["confirmed"]:
         command = ["personal-agent"]

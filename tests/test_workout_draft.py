@@ -110,3 +110,68 @@ class WorkoutDraftTest(unittest.TestCase):
             conn.execute("DROP TRIGGER simulate_failure")
         self.assertTrue(draft.confirm(self.store, key, 1))
         self.assertEqual(len(self.logged()), 5)
+
+    def test_cli_repeat_copies_only_requested_exercise_and_preserves_source(self):
+        self.cli("log", "卧推", "--date", "2026-12-07", "--kg", "50", "--reps", "10")
+        self.cli("draft", "卧推60公斤8、8；俯卧撑12；卧推57.5公斤7", "--date", "2026-12-08")
+        self.cli("confirm", "1", "--revision", "1")
+        original = self.cli("day", "2026-12-08")
+        self.assertEqual(original.splitlines()[1:], [
+            "1. 卧推  60 kg × 8", "2. 卧推  60 kg × 8", "3. 俯卧撑  自重 × 12", "4. 卧推  57.5 kg × 7",
+        ])
+        self.assertIn("2 个动作，共 4 组、35 次", original)
+        self.cli("log", "划船", "--date", "2026-12-09", "--kg", "40", "--reps", "9")
+        pending = self.cli("repeat", "卧推", "--date", self.day)
+        self.assertIn("复用 2026-12-08", pending)
+        self.assertIn("3. 卧推  57.5 kg × 7", pending)
+        self.assertNotIn("俯卧撑", pending)
+        self.assertIn("没有已入库", self.cli("day", self.day))
+        self.cli("edit", "2", "3", "--reps", "8")
+        self.cli("confirm", "2", "--revision", "2")
+        self.assertIn("新增 0 组", self.cli("confirm", "2", "--revision", "2"))
+        self.assertIn("3. 卧推  57.5 kg × 8", self.cli("day", self.day))
+        self.assertEqual(self.cli("day", "2026-12-08"), original)
+
+    def test_repeat_uses_calendar_dates_and_excludes_target_future_and_pending(self):
+        for day, reps in [(self.day, 1), ("2026-12-11", 2), ("2026-12-08", 3), ("2026-11-28", 4)]:
+            workout.record(self.store, day, "俯卧撑", [reps])
+        draft.create(self.store, "俯卧撑50", "2026-12-09")
+        key = draft.repeat(self.store, "俯卧撑", self.day)
+        self.assertIn("1. 俯卧撑  自重 × 3", draft.preview(self.store, key))
+        historic = draft.repeat(self.store, "俯卧撑", "2026-12-01")
+        self.assertIn("复用 2026-11-28", draft.preview(self.store, historic))
+        exact = draft.repeat(self.store, "俯卧撑", self.day, "2026-11-28")
+        self.assertIn("1. 俯卧撑  自重 × 4", draft.preview(self.store, exact))
+        same_day = draft.repeat(self.store, "俯卧撑", self.day, self.day)
+        self.assertIn("1. 俯卧撑  自重 × 1", draft.preview(self.store, same_day))
+
+    def test_missing_or_invalid_source_does_not_create_a_draft(self):
+        workout.record(self.store, "2026-12-08", "划船", [10], 40)
+        for args in [
+            ("卧推",), ("划船", "--from", "2026-12-07"), ("划船", "--from", "2026-12-11"),
+            ("划船", "--from", "2026-02-30"), ("",),
+        ]:
+            self.cli("repeat", *args, "--date", self.day, success=False)
+        self.cli("day", "2026-02-30", success=False)
+        with self.store.connection() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM workout_drafts").fetchone()[0], 0)
+        self.assertEqual(self.logged(), [("划船", 10, 40000)])
+
+    def test_latest_day_ignores_future_dates_and_unconfirmed_drafts(self):
+        workout.record(self.store, "9999-12-31", "深蹲", [1], 45)
+        draft.create(self.store, "自重深蹲 10", "2000-02-02")
+        self.assertIn("还没有已入库", self.cli("day"))
+        workout.record(self.store, "2000-02-01", "深蹲", [10], 45)
+        self.assertIn("2000-02-01", self.cli("day"))
+        self.assertIn("45 kg × 1", self.cli("day", "9999-12-31"))
+
+    def test_all_sets_are_copied_with_exact_stored_load_and_remain_a_snapshot(self):
+        for count in (100, 5):
+            workout.record(self.store, "2026-12-08", "器械训练", [2] * count, "1234.567")
+        key = draft.repeat(self.store, "器械训练", self.day)
+        workout.record(self.store, "2026-12-08", "器械训练", [5], 1)
+        self.assertIn("105. 器械训练  1234.567 kg × 2", draft.preview(self.store, key))
+        draft.confirm(self.store, key, 1)
+        with self.store.connection() as conn:
+            rows = workout.day_sets(conn, self.day)
+        self.assertEqual([(r["grams"], r["reps"]) for r in rows], [(1234567, 2)] * 105)

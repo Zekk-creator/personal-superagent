@@ -97,6 +97,36 @@ def record(store, day, exercise, reps, kg=None):
         )
 
 
+def day_sets(conn, day, exercise=None):
+    """Read confirmed sets in original log order, retaining the stored load in grams."""
+    sql = "SELECT exercise, reps, grams, grams/1000.0 AS kg FROM workout_sets WHERE day=?"
+    params = (day,)
+    if exercise is not None:
+        sql += " AND exercise=?"
+        params = (day, exercise)
+    return conn.execute(sql + " ORDER BY id", params).fetchall()
+
+
+def day_report(store, day=None):
+    with store.connection() as conn:
+        conn.execute("BEGIN")
+        if day is None:
+            day = conn.execute("SELECT max(day) FROM workout_sets WHERE day<=?",
+                               (date.today().isoformat(),)).fetchone()[0]
+            if day is None:
+                return "截至今天还没有已入库的训练记录。"
+        else:
+            day = iso_day(day)
+        rows = day_sets(conn, day)
+    if not rows:
+        return f"{day} 没有已入库的训练记录。"
+    exercises = len({row["exercise"] for row in rows})
+    reps = sum(row["reps"] for row in rows)
+    lines = [f"{day} · {exercises} 个动作，共 {len(rows)} 组、{reps} 次"]
+    lines.extend(f"{i}. {row['exercise']}  {format_set(row)}" for i, row in enumerate(rows, 1))
+    return "\n".join(lines)
+
+
 def week_context(store, end):
     """Fence all tool reads at the same append-only log ID as the inline counts."""
     start = date.fromordinal(max(1, date.fromisoformat(end).toordinal() - 6)).isoformat()
@@ -186,5 +216,9 @@ def report(week, latest, pages, decisions, pending):
 
 
 def format_set(row):
-    load = "自重" if row["kg"] is None else f"{row['kg']:g} kg"
+    if row["kg"] is None:
+        load = "自重"
+    else:
+        kg = f"{row['kg']:.3f}".rstrip("0").rstrip(".")
+        load = f"{kg} kg"
     return f"{load} × {row['reps']}"

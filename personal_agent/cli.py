@@ -37,6 +37,12 @@ def parser():
     history.add_argument("exercise")
     history.add_argument("--end", default=date.today().isoformat())
     history.add_argument("--offset", type=int, default=0)
+    day = training.add_parser("day", help="show all confirmed sets on a training day in log order")
+    day.add_argument("date", nargs="?", help="YYYY-MM-DD (defaults to the latest logged day through today)")
+    repeat = training.add_parser("repeat", help="draft this exercise from an earlier training day")
+    repeat.add_argument("exercise", help="exact exercise name as recorded")
+    repeat.add_argument("--date", default=date.today().isoformat(), help="target date (default: today)")
+    repeat.add_argument("--from", dest="source_day", help="exact source date (default: latest before target)")
     review = training.add_parser("review", help="start or continue a seven-day training review")
     review.add_argument("message", nargs="?", default="请复盘最近七天已记录的训练，概括训练天数、动作和组数。")
     review.add_argument("--end", default=date.today().isoformat())
@@ -112,9 +118,14 @@ def serve(store, args):
 
 
 def workout_command(store, args):
-    if args.action == "draft":
-        draft = workout_draft.create(store, args.text, args.date)
+    if args.action in ("draft", "repeat"):
+        if args.action == "repeat":
+            draft = workout_draft.repeat(store, args.exercise, args.date, args.source_day)
+        else:
+            draft = workout_draft.create(store, args.text, args.date)
         print(workout_draft.preview(store, draft))
+    elif args.action == "day":
+        print(workout.day_report(store, args.date))
     elif args.action == "preview":
         print(workout_draft.preview(store, args.id))
     elif args.action == "edit":
