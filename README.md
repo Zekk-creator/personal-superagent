@@ -178,6 +178,21 @@ flowchart LR
 
 `personal-agent list` 显示 `queued`、`running`、`done` 和 `failed`。`personal-agent show TASK` 显示完整对话和最近的错误。模型故障最多尝试三次，前两次失败分别等待 2 秒、4 秒。修复原因后可运行 `personal-agent retry TASK`。Ctrl+C 或 SIGTERM 会停止领取新任务，给正在执行的任务 5 秒交付时间。随后终止尚未交付的 Worker 并归还任务；如果数据库当时无法归还，重启后按租约回收。
 
+## 备份、校验与恢复
+
+备份可在服务运行时创建。SQLite 在线备份 API 会生成一个一致快照，目标写完、校验并同步到磁盘后才会显示完成。目标目录需事先创建，已存在的目标默认不会覆盖。
+
+```bash
+mkdir -p "$HOME/.personal-agent/backups"
+personal-agent db backup "$HOME/.personal-agent/backups/before-upgrade.sqlite3"
+personal-agent db verify "$HOME/.personal-agent/backups/before-upgrade.sqlite3"
+personal-agent db restore "$HOME/.personal-agent/backups/before-upgrade.sqlite3"
+```
+
+`verify` 检查 SQLite 页完整性、外键关系、数据库版本和任务状态一致性，并报告任务、事件、训练组、草稿和待决定数量。恢复前会重新验证备份。它要求所有 Agent 服务停止，并检查当前没有运行中的任务，再使用进程锁和 SQLite 文件锁暂时禁止数据库访问。备份快照中尚未交付的任务会重新排队，恢复操作在同目录内准备并验证替换文件后再原子切换。
+
+备份文件含任务对话、笔记快照和训练记录，会以当前账户专属权限创建。请将它存放在私有目录，并定期复制到另一台设备或独立存储介质。恢复前保留额外备份，以便返回当前状态。
+
 个人笔记的快照和回复以明文保存在状态目录的 `tasks.sqlite3` 中。默认配置下，推理在本机进行。当前版本使用显式任务名和文件归属进行路由；跨平台消息接入、由模型判断任务是否偏航的 Watchdog 属于后续可扩展的部分。
 
 ## 开发
@@ -186,6 +201,14 @@ flowchart LR
 python -m unittest discover -s tests -v
 ```
 
-测试使用临时数据库和本地模拟服务，可离线运行。覆盖并发领取、过期回复、Worker 租约回收、失败重试、文件去重、工具读取隔离和 Ollama 请求格式。
+测试使用临时数据库和本地模拟服务，可离线运行。覆盖并发领取、过期回复、Worker 租约回收、失败重试、文件去重、工具读取隔离、Ollama 请求格式，以及备份并发写入、校验和恢复。可用 `python -m unittest discover -s tests -v` 在升级后重跑所有验收。
+
+以本地模拟模型执行常驻负载测试，并按秒数指定时长：
+
+```bash
+python3 scripts/soak_runtime.py --duration 3600 --rate 1 --sample 60
+```
+
+脚本会周期记录调度器和 Worker 进程树的 RSS、文件描述符数量，并核对每个任务最终交付一次和 SQLite 完整性。
 
 [MIT License](LICENSE)

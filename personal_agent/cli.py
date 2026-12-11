@@ -14,6 +14,7 @@ from .model import Ollama
 from .runtime import run_service
 from .store import Store
 from . import workout, workout_draft
+from .maintenance import backup_database, restore_database, verify_database
 
 
 def parser():
@@ -77,6 +78,15 @@ def parser():
     answer = choices.add_parser("answer")
     answer.add_argument("id", type=int)
     answer.add_argument("answer")
+    db = commands.add_parser("db", help="create, inspect, and restore SQLite backups")
+    db_commands = db.add_subparsers(dest="db_action", required=True)
+    backup = db_commands.add_parser("backup", help="create a consistent online backup")
+    backup.add_argument("path", type=Path)
+    backup.add_argument("--overwrite", action="store_true", help="replace an existing backup atomically")
+    verify = db_commands.add_parser("verify", help="check backup integrity and record counts")
+    verify.add_argument("path", type=Path)
+    restore = db_commands.add_parser("restore", help="replace the task database from a verified backup")
+    restore.add_argument("path", type=Path)
     commands.add_parser("list", help="list tasks and their states")
     show = commands.add_parser("show", help="view a task and its replies")
     show.add_argument("thread")
@@ -176,6 +186,18 @@ def main(argv=None):
                     print(f"#{row['id']}  {row['thread']}  {row['question']}")
                 if not rows:
                     print("No pending decisions.")
+        elif args.command == "db":
+            if args.db_action == "backup":
+                summary = backup_database(store, args.path, overwrite=args.overwrite)
+                print(f"Backup created: {args.path.expanduser().absolute()}")
+            elif args.db_action == "verify":
+                summary = verify_database(args.path.expanduser())
+                print(f"Backup verified: {args.path.expanduser().absolute()}")
+            else:
+                requeued, summary = restore_database(store, args.path)
+                print(f"Database restored: {args.path.expanduser().absolute()}")
+                print(f"Recovered {requeued} in-progress task(s) to the queue.")
+            print("  " + ", ".join(f"{name}={value}" for name, value in summary.items()))
         elif args.command == "list":
             for row in store.tasks():
                 print(f"{row['state']:8}  {row['thread']}")

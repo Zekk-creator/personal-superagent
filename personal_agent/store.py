@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fcntl
+import os
 import sqlite3
 import time
 import uuid
@@ -112,17 +114,61 @@ class Store:
 
     @contextmanager
     def connection(self, *, write=False, timeout=10):
-        conn = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
-        conn.row_factory = sqlite3.Row
+        with self.maintenance_lock(timeout=timeout):
+            conn = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA foreign_keys=ON")
+                if write:
+                    conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                if write:
+                    conn.commit()
+            finally:
+                conn.close()
+
+    @contextmanager
+    def maintenance_lock(self, *, exclusive=False, timeout=10):
+        """Coordinate snapshots and restore with all processes using this Store."""
+        lock_path = self.path.with_name(self.path.name + ".maintenance.lock")
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        deadline = time.monotonic() + timeout
         try:
-            conn.execute("PRAGMA foreign_keys=ON")
-            if write:
-                conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            if write:
-                conn.commit()
+            while True:
+                try:
+                    fcntl.flock(descriptor, operation | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise sqlite3.OperationalError("database is locked") from exc
+                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            yield
         finally:
-            conn.close()
+            os.close(descriptor)
+
+    @contextmanager
+    def service_lock(self, *, exclusive=False, timeout=None):
+        """Let multiple services run while allowing restore to exclude all of them."""
+        lock_path = self.path.with_name(self.path.name + ".service.lock")
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            if timeout is None:
+                fcntl.flock(descriptor, operation)
+            else:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(descriptor, operation | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError as exc:
+                        if time.monotonic() >= deadline:
+                            raise sqlite3.OperationalError("agent service is running") from exc
+                        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            yield
+        finally:
+            os.close(descriptor)
 
     def submit(self, thread, message, attachment=None, *, source=None, decisions=False, review_end=None):
         """Source is an optional (absolute inbox path, content digest) pair."""

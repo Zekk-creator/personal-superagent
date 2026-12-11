@@ -111,29 +111,30 @@ class WorkerPool:
 
 
 def run_service(store, model, workers, inbox, stopped, *, poll=POLL_SECONDS, grace=SHUTDOWN_GRACE):
-    pool = WorkerPool(store, model, workers)
-    last_error = None
-    inbox_error = None
-    try:
-        while not stopped.is_set():
-            try:
-                pool.reap()
-                if inbox:
-                    try:
-                        inbox.scan(store)
-                        inbox_error = None
-                    except OSError as exc:
-                        if str(exc) != inbox_error:
-                            inbox_error = str(exc)
-                            print(f"Inbox unavailable: {exc}", file=sys.stderr, flush=True)
-                pool.dispatch(stopped)
-                last_error = None
-            except (sqlite3.OperationalError, OSError) as exc:
-                if isinstance(exc, sqlite3.OperationalError) and not is_busy(exc):
-                    raise
-                if str(exc) != last_error:
-                    print(f"Dispatcher will retry: {exc}", file=sys.stderr, flush=True)
-                    last_error = str(exc)
-            stopped.wait(poll)
-    finally:
-        pool.close(grace)
+    with store.service_lock():
+        pool = WorkerPool(store, model, workers)
+        last_error = None
+        inbox_error = None
+        try:
+            while not stopped.is_set():
+                try:
+                    pool.reap()
+                    if inbox:
+                        try:
+                            inbox.scan(store)
+                            inbox_error = None
+                        except OSError as exc:
+                            if str(exc) != inbox_error:
+                                inbox_error = str(exc)
+                                print(f"Inbox unavailable: {exc}", file=sys.stderr, flush=True)
+                    pool.dispatch(stopped)
+                    last_error = None
+                except (sqlite3.OperationalError, OSError) as exc:
+                    if isinstance(exc, sqlite3.OperationalError) and not is_busy(exc):
+                        raise
+                    if str(exc) != last_error:
+                        print(f"Dispatcher will retry: {exc}", file=sys.stderr, flush=True)
+                        last_error = str(exc)
+                stopped.wait(poll)
+        finally:
+            pool.close(grace)
